@@ -1625,35 +1625,12 @@ static int lan78xx_link_reset(struct lan78xx_net *dev)
 	int ladv, radv, ret = 0, link;
 
 	pr_debug(" SOFTING LINK RESET %d %d", __LINE__, ret);
-	
-	/* If PHY hasn't been started yet (interface not opened), start it now
-	 * to enable link detection during boot-time initialization.
-	 * This is safe here because we're in work queue context.
+
+	/* Leave PHY startup to open/reset-resume instead of restarting it here.
+	 * This removes the previous link-detection-before-open workaround;
+	 * boot-time detection must be revalidated with this change.
 	 */
-	if (phydev) {
-		switch (phydev->state) {
-		case PHY_DOWN:
-		case PHY_READY:
-		case PHY_HALTED:
-			if (net_ratelimit()) {
-				netdev_info(dev->net,
-					    "Link reset: starting PHY for boot-time link detection (state: %d)\n",
-					    phydev->state);
-			}
-			phy_start(phydev);
-			/* Give PHY a moment to initialize before reading status */
-			msleep(100);
-			break;
-		default:
-			if (net_ratelimit()) {
-				netdev_dbg(dev->net,
-					   "Link reset: PHY already active (state: %d)\n",
-					   phydev->state);
-			}
-			break;
-		}
-	}
-	
+
 	/* clear LAN78xx interrupt status - continue even if this fails
 	 * to avoid getting stuck in an interrupt storm
 	 */
@@ -1762,6 +1739,12 @@ static int lan78xx_link_reset(struct lan78xx_net *dev)
 static void lan78xx_defer_kevent(struct lan78xx_net *dev, int work)
 {
 	pr_debug(" SOFTING  %d ", __LINE__);
+	/* Reject new requests once disconnect is observed; teardown must still
+	 * quiesce event producers and drain work already in flight.
+	 */
+	if (test_bit(EVENT_DEV_DISCONNECT, &dev->flags))
+		return;
+
 	set_bit(work, &dev->flags);
 	
 	/* For critical events like LINK_RESET, try to wake up the USB interface
@@ -3690,11 +3673,11 @@ static int lan78xx_open(struct net_device *net)
 	pr_debug(" SOFTING  %d %d", __LINE__, ret);
 	mutex_lock(&dev->dev_mutex);
 
-	phy_start(net->phydev);
+	/* phy_start() warns if the PHY is already active. */
+	if (!phy_is_started(net->phydev))
+		phy_start(net->phydev);
 
-	/* Force initial link status check */
-	lan78xx_defer_kevent(dev, EVENT_LINK_RESET);
-
+	/* Defer the initial link reset until the end of successful open below. */
 	netif_dbg(dev, ifup, dev->net, "phy initialised successfully");
 
 	/* for Link Check */
@@ -4803,17 +4786,16 @@ static void lan78xx_disconnect(struct usb_interface *intf)
 	udev = interface_to_usbdev(intf);
 	net = dev->net;
 
-	unregister_netdev(net);
-
-	/* Ensure proper cleanup order */
-	if (timer_pending(&dev->stat_monitor))
-		del_timer_sync(&dev->stat_monitor);
-	set_bit(EVENT_DEV_DISCONNECT, &dev->flags);
+	/* Drain driver link work before unregistering the network device. */
+	del_timer_sync(&dev->stat_monitor);
 	cancel_delayed_work_sync(&dev->wq);
-	
-	/* Stop PHY to prevent further link events */
-	if (net->phydev)
-		phy_stop(net->phydev);
+	/* In-flight work may have rearmed the timer before it finished. */
+	del_timer_sync(&dev->stat_monitor);
+
+	/* ndo_stop handles an open PHY; phy_disconnect below handles one still
+	 * started on a closed interface. Do not issue a redundant phy_stop().
+	 */
+	unregister_netdev(net);
 
 	phydev = net->phydev;
 
@@ -4828,9 +4810,6 @@ static void lan78xx_disconnect(struct usb_interface *intf)
 	}
 
 	usb_scuttle_anchored_urbs(&dev->deferred);
-
-	if (timer_pending(&dev->stat_monitor))
-		del_timer_sync(&dev->stat_monitor);
 
 	lan78xx_unbind(dev, intf);
 
@@ -5783,15 +5762,26 @@ static int lan78xx_reset_resume(struct usb_interface *intf)
 
 	netif_dbg(dev, ifup, dev->net, "(reset) resuming device");
 
+	/* Serialize reset and PHY startup against open/stop. */
+	mutex_lock(&dev->dev_mutex);
+
 	ret = lan78xx_reset(dev);
 	pr_debug(" SOFTING  %d %d", __LINE__, ret);
 	if (ret < 0)
-		return ret;
+		goto out;
 
-	phy_start(dev->net->phydev);
+	/* Reset-resume can encounter a PHY whose state is already started. */
+	if (!phy_is_started(dev->net->phydev))
+		phy_start(dev->net->phydev);
 
 	/* Force link status check after reset resume */
 	lan78xx_defer_kevent(dev, EVENT_LINK_RESET);
+
+out:
+	/* lan78xx_resume() takes dev_mutex itself. */
+	mutex_unlock(&dev->dev_mutex);
+	if (ret < 0)
+		return ret;
 
 	ret = lan78xx_resume(intf);
 
