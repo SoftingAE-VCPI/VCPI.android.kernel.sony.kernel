@@ -26,6 +26,7 @@
 #include <linux/irqchip/chained_irq.h>
 #include <linux/microchipphy.h>
 #include <linux/phy_fixed.h>
+#include <linux/rtnetlink.h>
 #include <linux/of_mdio.h>
 #include <linux/of_net.h>
 #include <linux/string.h>
@@ -413,6 +414,8 @@ struct lan78xx_net {
 	struct usb_anchor	deferred;
 
 	struct mutex		dev_mutex; /* serialise open/stop wrt suspend/resume */
+	struct mutex		phy_boot_lock; /* serialise boot PHY startup */
+	bool			phy_boot_start;
 	struct mutex		mdiobus_mutex; /* for MDIO bus access */
 	struct mutex		ctrl_mutex; /* serialize all EP0 vendor register ops */
 	unsigned int		pipe_in, pipe_out, pipe_intr;
@@ -1622,38 +1625,35 @@ static int lan78xx_link_reset(struct lan78xx_net *dev)
 {
 	struct phy_device *phydev = dev->net->phydev;
 	struct ethtool_link_ksettings ecmd;
+	bool started = false;
 	int ladv, radv, ret = 0, link;
 
 	pr_debug(" SOFTING LINK RESET %d %d", __LINE__, ret);
-	
-	/* If PHY hasn't been started yet (interface not opened), start it now
-	 * to enable link detection during boot-time initialization.
-	 * This is safe here because we're in work queue context.
-	 */
-	if (phydev) {
-		switch (phydev->state) {
-		case PHY_DOWN:
-		case PHY_READY:
-		case PHY_HALTED:
-			if (net_ratelimit()) {
-				netdev_info(dev->net,
-					    "Link reset: starting PHY for boot-time link detection (state: %d)\n",
-					    phydev->state);
-			}
+
+	mutex_lock(&dev->phy_boot_lock);
+	if (phydev && dev->phy_boot_start &&
+	    !test_bit(EVENT_DEV_DISCONNECT, &dev->flags)) {
+		enum phy_state state;
+
+		mutex_lock(&phydev->lock);
+		state = phydev->state;
+		mutex_unlock(&phydev->lock);
+		if (state == PHY_READY || state == PHY_HALTED) {
 			phy_start(phydev);
-			/* Give PHY a moment to initialize before reading status */
-			msleep(100);
-			break;
-		default:
-			if (net_ratelimit()) {
-				netdev_dbg(dev->net,
-					   "Link reset: PHY already active (state: %d)\n",
-					   phydev->state);
-			}
-			break;
+			dev->phy_boot_start = false;
+			started = true;
+		} else if (state >= PHY_UP) {
+			dev->phy_boot_start = false;
+		} else if (net_ratelimit()) {
+			netdev_warn(dev->net,
+				    "Cannot start PHY for boot link detection (state: %d)\n",
+				    state);
 		}
 	}
-	
+	mutex_unlock(&dev->phy_boot_lock);
+	if (started)
+		msleep(100);
+
 	/* clear LAN78xx interrupt status - continue even if this fails
 	 * to avoid getting stuck in an interrupt storm
 	 */
@@ -1762,6 +1762,12 @@ static int lan78xx_link_reset(struct lan78xx_net *dev)
 static void lan78xx_defer_kevent(struct lan78xx_net *dev, int work)
 {
 	pr_debug(" SOFTING  %d ", __LINE__);
+	/* Reject new requests once disconnect is observed; teardown must still
+	 * quiesce event producers and drain work already in flight.
+	 */
+	if (test_bit(EVENT_DEV_DISCONNECT, &dev->flags))
+		return;
+
 	set_bit(work, &dev->flags);
 	
 	/* For critical events like LINK_RESET, try to wake up the USB interface
@@ -3690,11 +3696,19 @@ static int lan78xx_open(struct net_device *net)
 	pr_debug(" SOFTING  %d %d", __LINE__, ret);
 	mutex_lock(&dev->dev_mutex);
 
-	phy_start(net->phydev);
+	if (test_bit(EVENT_DEV_DISCONNECT, &dev->flags)) {
+		ret = -ENODEV;
+		goto done;
+	}
 
-	/* Force initial link status check */
-	lan78xx_defer_kevent(dev, EVENT_LINK_RESET);
+	mutex_lock(&dev->phy_boot_lock);
+	dev->phy_boot_start = false;
+	/* phy_start() warns if the PHY is already active. */
+	if (!phy_is_started(net->phydev))
+		phy_start(net->phydev);
+	mutex_unlock(&dev->phy_boot_lock);
 
+	/* Defer the initial link reset until the end of successful open below. */
 	netif_dbg(dev, ifup, dev->net, "phy initialised successfully");
 
 	/* for Link Check */
@@ -3797,6 +3811,10 @@ static int lan78xx_stop(struct net_device *net)
 
 	mutex_lock(&dev->dev_mutex);
 
+	mutex_lock(&dev->phy_boot_lock);
+	dev->phy_boot_start = false;
+	mutex_unlock(&dev->phy_boot_lock);
+
 	pr_debug(" SOFTING  %d ", __LINE__);
 	if (timer_pending(&dev->stat_monitor))
 		del_timer_sync(&dev->stat_monitor);
@@ -3820,8 +3838,8 @@ static int lan78xx_stop(struct net_device *net)
 	lan78xx_stop_rx_path(dev);
 
 	pr_debug(" SOFTING  %d ", __LINE__);
-	if (net->phydev) {
-	pr_debug(" SOFTING  %d ", __LINE__);
+	if (net->phydev && phy_is_started(net->phydev)) {
+		pr_debug(" SOFTING  %d ", __LINE__);
 		phy_stop(net->phydev);
 	}
 
@@ -4803,17 +4821,25 @@ static void lan78xx_disconnect(struct usb_interface *intf)
 	udev = interface_to_usbdev(intf);
 	net = dev->net;
 
-	unregister_netdev(net);
-
-	/* Ensure proper cleanup order */
-	if (timer_pending(&dev->stat_monitor))
-		del_timer_sync(&dev->stat_monitor);
-	set_bit(EVENT_DEV_DISCONNECT, &dev->flags);
+	/* Drain driver link work before unregistering the network device. */
+	del_timer_sync(&dev->stat_monitor);
 	cancel_delayed_work_sync(&dev->wq);
-	
-	/* Stop PHY to prevent further link events */
-	if (net->phydev)
-		phy_stop(net->phydev);
+	/* In-flight work may have rearmed the timer before it finished. */
+	del_timer_sync(&dev->stat_monitor);
+
+	/* Quiesce the PHY before unregister drains linkwatch. */
+	rtnl_lock();
+	dev_close(net);
+	mutex_lock(&dev->dev_mutex);
+	if (net->phydev) {
+		if (phy_is_started(net->phydev))
+			phy_stop(net->phydev);
+		/* PHY errors can leave a halted state-machine run pending. */
+		cancel_delayed_work_sync(&net->phydev->state_queue);
+	}
+	mutex_unlock(&dev->dev_mutex);
+	unregister_netdevice(net);
+	rtnl_unlock();
 
 	phydev = net->phydev;
 
@@ -4828,9 +4854,6 @@ static void lan78xx_disconnect(struct usb_interface *intf)
 	}
 
 	usb_scuttle_anchored_urbs(&dev->deferred);
-
-	if (timer_pending(&dev->stat_monitor))
-		del_timer_sync(&dev->stat_monitor);
 
 	lan78xx_unbind(dev, intf);
 
@@ -4943,6 +4966,8 @@ static int lan78xx_probe(struct usb_interface *intf,
 	skb_queue_head_init(&dev->txq_pend);
 	mutex_init(&dev->mdiobus_mutex);
 	mutex_init(&dev->dev_mutex);
+	mutex_init(&dev->phy_boot_lock);
+	dev->phy_boot_start = true;
 	mutex_init(&dev->ctrl_mutex);
 
 	tasklet_setup(&dev->bh, lan78xx_bh);
@@ -5783,15 +5808,34 @@ static int lan78xx_reset_resume(struct usb_interface *intf)
 
 	netif_dbg(dev, ifup, dev->net, "(reset) resuming device");
 
+	/* Serialize reset and PHY startup against open/stop. */
+	mutex_lock(&dev->dev_mutex);
+
+	if (test_bit(EVENT_DEV_DISCONNECT, &dev->flags)) {
+		ret = -ENODEV;
+		goto out;
+	}
+
 	ret = lan78xx_reset(dev);
 	pr_debug(" SOFTING  %d %d", __LINE__, ret);
 	if (ret < 0)
-		return ret;
+		goto out;
 
-	phy_start(dev->net->phydev);
+	mutex_lock(&dev->phy_boot_lock);
+	dev->phy_boot_start = false;
+	/* Reset-resume can encounter a PHY whose state is already started. */
+	if (!phy_is_started(dev->net->phydev))
+		phy_start(dev->net->phydev);
+	mutex_unlock(&dev->phy_boot_lock);
 
 	/* Force link status check after reset resume */
 	lan78xx_defer_kevent(dev, EVENT_LINK_RESET);
+
+out:
+	/* lan78xx_resume() takes dev_mutex itself. */
+	mutex_unlock(&dev->dev_mutex);
+	if (ret < 0)
+		return ret;
 
 	ret = lan78xx_resume(intf);
 
